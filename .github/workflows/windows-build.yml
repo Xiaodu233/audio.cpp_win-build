@@ -188,8 +188,6 @@ jobs:
           if (-not (Test-Path (Join-Path $sdk 'bin\glslc.exe'))) {
             throw "Vulkan SDK was not installed where expected: $sdk"
           }
-          # ggml-vulkan locates the SDK through VULKAN_SDK and shells out to
-          # glslc when compiling its shaders, so it must sit on PATH too.
           Add-Content -Path $env:GITHUB_ENV  -Value "VULKAN_SDK=$sdk"
           Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $sdk 'bin')
 
@@ -221,11 +219,6 @@ jobs:
           $extra = '${{ matrix.extra_cmake }}'.Trim()
           if ($extra) { $args += ($extra -split '\s+') }
 
-          # CPU ISA profile for the non-portable artifacts only. This mirrors
-          # scripts/build_windows.ps1 Get-CpuArchSettings('avx2'|'native'|
-          # 'baseline'). MSVC implies FMA/F16C with /arch:AVX2, so those ggml
-          # switches are not needed here. Portable variants keep CPU_ALL_VARIANTS
-          # (runtime dispatch) from their matrix extra_cmake.
           if ('${{ matrix.asset }}' -in @('cpu', 'vulkan')) {
             switch ($env:CPU_ARCH) {
               'avx2' {
@@ -298,8 +291,6 @@ jobs:
             throw "No vcruntime140 DLL anywhere under $($redist.FullName); the package would not start on a clean machine"
           }
 
-          # Cross-check against the real PE imports so a missing runtime can
-          # never be packaged silently again.
           $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
           if (-not $dumpbin) {
             Write-Host '::warning::dumpbin.exe is not on PATH; skipping import verification'
@@ -310,8 +301,6 @@ jobs:
               foreach ($line in (& $dumpbin /dependents $exe.Name 2>$null)) {
                 if ($line -match 'following dependencies') { $inDeps = $true; continue }
                 if (-not $inDeps) { continue }
-                # dumpbin emits a blank line right after the header; blank
-                # lines are skipped and only real text ends the section.
                 if ($line.Trim() -eq '') { continue }
                 if ($line -match '^\s+([A-Za-z0-9_.\-]+\.dll)\s*$') { $deps[$Matches[1]] = $true }
                 else { $inDeps = $false }
@@ -371,8 +360,6 @@ jobs:
         working-directory: build/${{ matrix.asset }}/bin
         run: |
           $ErrorActionPreference = 'Stop'
-          # Resolve the repo root through GITHUB_WORKSPACE instead of counting
-          # ".." levels - a miscount silently tries to copy build\LICENSE.
           $root = $env:GITHUB_WORKSPACE
           if (-not $root) { $root = (Resolve-Path '..\..\..').Path }
           Write-Host "repo root: $root"
@@ -410,9 +397,6 @@ jobs:
         if: ${{ env.INCLUDE_LIBS }}
         run: |
           $ErrorActionPreference = 'Stop'
-          # Mirrors the `lib-windows-x64-*` steps in upstream release.yml:
-          # reconfigure the same build tree with AUDIOCPP_BUILD_C_API=ON and
-          # compile the `audiocpp` shared library target.
           cmake -S . -B "build/${{ matrix.asset }}" -DAUDIOCPP_BUILD_C_API=ON
           if ($LASTEXITCODE -ne 0) { throw "C API configure failed with exit code $LASTEXITCODE" }
           cmake --build "build/${{ matrix.asset }}" --config Release -j $env:NUMBER_OF_PROCESSORS --target audiocpp
@@ -539,9 +523,6 @@ jobs:
       - name: Bundle CUDA runtime
         run: |
           $ErrorActionPreference = 'Stop'
-          # robocopy reports SUCCESS with exit codes 0-7 (1 = files copied).
-          # PowerShell would turn a non-zero native exit into an error, so opt
-          # out and only treat >=8 as a real failure.
           if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
             $PSNativeCommandUseErrorActionPreference = $false
           }
@@ -667,7 +648,6 @@ jobs:
         working-directory: build/cuda${{ matrix.label }}/bin
         run: |
           $ErrorActionPreference = 'Stop'
-          # Same GITHUB_WORKSPACE-based resolution as the CPU/Vulkan job.
           $root = $env:GITHUB_WORKSPACE
           if (-not $root) { $root = (Resolve-Path '..\..\..').Path }
           Write-Host "repo root: $root"
@@ -682,7 +662,6 @@ jobs:
               Write-Host "::warning::$src not present in the checkout; skipping"
             }
           }
-          # ggml-*.dll must be here: CPU_ALL_VARIANTS makes backends shared.
           $entries = Get-ChildItem -Force | Sort-Object Name
           $entries | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
           @("**package contents - cuda${{ matrix.label }} bin (top level)**", '') +
@@ -708,15 +687,21 @@ jobs:
           }
           $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
-      - name: Build and stage C API library
+      - name: Build C API library
+        if: ${{ env.INCLUDE_LIBS }}
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul
+          if errorlevel 1 exit /b 1
+          cmake -S . -B "build/cuda${{ matrix.label }}" -DAUDIOCPP_BUILD_C_API=ON
+          if errorlevel 1 exit /b 1
+          cmake --build "build/cuda${{ matrix.label }}" --config Release -j %NUMBER_OF_PROCESSORS% --target audiocpp
+          if errorlevel 1 exit /b 1
+
+      - name: Stage C API library
         if: ${{ env.INCLUDE_LIBS }}
         run: |
           $ErrorActionPreference = 'Stop'
-          cmake -S . -B "build/cuda${{ matrix.label }}" -DAUDIOCPP_BUILD_C_API=ON
-          if ($LASTEXITCODE -ne 0) { throw "C API configure failed with exit code $LASTEXITCODE" }
-          cmake --build "build/cuda${{ matrix.label }}" --config Release -j $env:NUMBER_OF_PROCESSORS --target audiocpp
-          if ($LASTEXITCODE -ne 0) { throw "C API build failed with exit code $LASTEXITCODE" }
-
           $root = $env:GITHUB_WORKSPACE
           $lib = Join-Path $root "dist-lib-cuda${{ matrix.label }}"
           New-Item -ItemType Directory -Force -Path (Join-Path $lib 'libs'), (Join-Path $lib 'include') | Out-Null
@@ -784,8 +769,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Each artifact is a directory holding one zip; flatten them so the
-          # upload glob below matches real files.
           mkdir -p dist
           find assets -type f -name '*.zip' -exec mv {} dist/ \;
           rm -rf assets
