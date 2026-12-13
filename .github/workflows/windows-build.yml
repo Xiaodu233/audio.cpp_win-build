@@ -1,0 +1,831 @@
+name: Windows Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Asset version, e.g. 0.9.8 or v0.9.8. Blank = nearest v* tag of the source revision.'
+        required: false
+        default: ''
+        type: string
+      source_repository:
+        description: 'Source repository to build. Defaults to upstream 0xShug0/audio.cpp.'
+        required: false
+        default: '0xShug0/audio.cpp'
+        type: string
+      source_ref:
+        description: 'Source branch/tag/SHA. Blank = current default branch HEAD of that repository.'
+        required: false
+        default: ''
+        type: string
+      publish:
+        description: 'Attach zips to a Release in the SOURCE repo. Needs PUBLISH_TOKEN for a different repo.'
+        required: false
+        default: false
+        type: boolean
+      include_c_api_libs:
+        description: 'Also build the lib-windows-x64-*.zip C API archives (upstream parity).'
+        required: false
+        default: true
+        type: boolean
+      cpu_arch:
+        description: 'ISA baseline for cpu/vulkan artifacts (portable ones stay runtime-dispatched).'
+        required: false
+        default: 'avx2'
+        type: choice
+        options:
+          - avx2
+          - native
+          - baseline
+      enable_lto:
+        description: 'Enable ggml link-time optimization: small runtime gain, noticeably slower build.'
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+env:
+  GH_TOKEN: ${{ secrets.PUBLISH_TOKEN || github.token }}
+  SOURCE_REPOSITORY: ${{ inputs.source_repository || '0xShug0/audio.cpp' }}
+  SOURCE_REF: ${{ inputs.source_ref || '' }}
+  INCLUDE_LIBS: ${{ inputs.include_c_api_libs == null || inputs.include_c_api_libs }}
+  CPU_ARCH: ${{ inputs.cpu_arch || 'avx2' }}
+  ENABLE_LTO: ${{ inputs.enable_lto || false }}
+  BUILD_TARGETS: audiocpp_cli audiocpp_server audiocpp_gguf
+  CMAKE_VERSION: '4.5.1'
+  NINJA_VERSION: '1.13.2'
+  VULKAN_VERSION: '1.4.363.1'
+  CUDA_EXTRA_FLAGS: '--diag-suppress=177,550,221'
+
+concurrency:
+  group: release
+  queue: max
+
+jobs:
+  get-version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      source_sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          token: ${{ secrets.PUBLISH_TOKEN || github.token }}
+          ref: ${{ env.SOURCE_REF || 'HEAD' }}
+
+      - name: Resolve source revision and tag
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "source repo: ${SOURCE_REPOSITORY} @ ${SHA}"
+
+          TAG="${{ inputs.version }}"
+          if [[ -z "$TAG" ]]; then
+            if [[ "${{ github.ref_type }}" == "tag" ]]; then
+              TAG="${{ github.ref_name }}"
+            else
+              TAG="$(git describe --tags --match 'v*' --abbrev=0 2>/dev/null || true)"
+              if [[ -z "$TAG" ]]; then TAG="v0.0.0-${SHA:0:7}"; fi
+            fi
+          fi
+          [[ "$TAG" == v* ]] || TAG="v${TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: 'Windows x64 (${{ matrix.asset }})'
+    needs: get-version
+    runs-on: windows-2022
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset: cpu
+            enable_vulkan: 'OFF'
+            extra_cmake: ''
+            needs_vulkan: false
+          - asset: cpu-portable
+            enable_vulkan: 'OFF'
+            extra_cmake: >-
+              -DENGINE_ENABLE_NATIVE_CPU=OFF
+              -DENGINE_ENABLE_LLAMAFILE=OFF
+              -DENGINE_ENABLE_CPU_ALL_VARIANTS=ON
+            needs_vulkan: false
+          - asset: vulkan
+            enable_vulkan: 'ON'
+            extra_cmake: ''
+            needs_vulkan: true
+          - asset: vulkan-portable
+            enable_vulkan: 'ON'
+            extra_cmake: >-
+              -DENGINE_ENABLE_NATIVE_CPU=OFF
+              -DENGINE_ENABLE_LLAMAFILE=OFF
+              -DENGINE_ENABLE_CPU_ALL_VARIANTS=ON
+              -DGGML_SSE42=OFF
+              -DGGML_BMI2=OFF
+            needs_vulkan: true
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          token: ${{ secrets.PUBLISH_TOKEN || github.token }}
+          ref: ${{ needs.get-version.outputs.source_sha }}
+
+      - name: Install CMake ${{ env.CMAKE_VERSION }} and Ninja ${{ env.NINJA_VERSION }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:RUNNER_TEMP 'tools'
+          $cmakeDir = Join-Path $tools "cmake-${{ env.CMAKE_VERSION }}-windows-x86_64"
+          $ninjaDir = Join-Path $tools 'ninja'
+          New-Item -ItemType Directory -Force -Path $tools, $ninjaDir | Out-Null
+
+          $cmakeZip = Join-Path $tools 'cmake.zip'
+          curl.exe -L --fail-with-body -o $cmakeZip `
+            "https://github.com/Kitware/CMake/releases/download/v${{ env.CMAKE_VERSION }}/cmake-${{ env.CMAKE_VERSION }}-windows-x86_64.zip"
+          Expand-Archive -LiteralPath $cmakeZip -DestinationPath $tools -Force
+
+          $ninjaZip = Join-Path $tools 'ninja.zip'
+          curl.exe -L --fail-with-body -o $ninjaZip `
+            "https://github.com/ninja-build/ninja/releases/download/v${{ env.NINJA_VERSION }}/ninja-win.zip"
+          Expand-Archive -LiteralPath $ninjaZip -DestinationPath $ninjaDir -Force
+
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $cmakeDir 'bin')
+          Add-Content -Path $env:GITHUB_PATH -Value $ninjaDir
+          & (Join-Path $cmakeDir 'bin\cmake.exe') --version | Select-Object -First 1
+
+      - name: MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Vulkan SDK ${{ env.VULKAN_VERSION }}
+        if: ${{ matrix.needs_vulkan }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'VulkanSDK-Installer.exe'
+          curl.exe -L --fail-with-body -o $installer `
+            "https://sdk.lunarg.com/sdk/download/${{ env.VULKAN_VERSION }}/windows/vulkansdk-windows-X64-${{ env.VULKAN_VERSION }}.exe"
+          & $installer --accept-licenses --default-answer --confirm-command install
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK installer failed with exit code $LASTEXITCODE" }
+          $sdk = "C:\\VulkanSDK\\${{ env.VULKAN_VERSION }}"
+          if (-not (Test-Path (Join-Path $sdk 'bin\glslc.exe'))) {
+            throw "Vulkan SDK was not installed where expected: $sdk"
+          }
+          # ggml-vulkan locates the SDK through VULKAN_SDK and shells out to
+          # glslc when compiling its shaders, so it must sit on PATH too.
+          Add-Content -Path $env:GITHUB_ENV  -Value "VULKAN_SDK=$sdk"
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $sdk 'bin')
+
+      - name: Configure
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $args = @(
+            '-S', '.',
+            '-B', "build/${{ matrix.asset }}",
+            '-G', 'Ninja',
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DCMAKE_C_FLAGS=/utf-8',
+            '-DCMAKE_CXX_FLAGS=/utf-8 /EHsc',
+            '-DENGINE_ENABLE_CUDA=OFF',
+            '-DENGINE_ENABLE_CUDA_GRAPHS=OFF',
+            '-DENGINE_ENABLE_VULKAN=${{ matrix.enable_vulkan }}',
+            '-DENGINE_ENABLE_METAL=OFF',
+            '-DENGINE_ENABLE_OPENMP=ON',
+            '-DGGML_OPENMP=ON',
+            '-DOpenMP_C_FLAGS=/openmp:experimental',
+            '-DOpenMP_CXX_FLAGS=/openmp:experimental',
+            '-DENGINE_ENABLE_LLAMAFILE=ON',
+            '-DENGINE_BUILD_TESTS=OFF',
+            '-DAUDIOCPP_DEPLOYMENT_BUILD=ON',
+            '-DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=ON',
+            '-DAUDIOCPP_USE_SYSTEM_OPENSSL=OFF',
+            '-DAUDIOCPP_VERSION=${{ needs.get-version.outputs.version }}'
+          )
+          $extra = '${{ matrix.extra_cmake }}'.Trim()
+          if ($extra) { $args += ($extra -split '\s+') }
+
+          # CPU ISA profile for the non-portable artifacts only. This mirrors
+          # scripts/build_windows.ps1 Get-CpuArchSettings('avx2'|'native'|
+          # 'baseline'). MSVC implies FMA/F16C with /arch:AVX2, so those ggml
+          # switches are not needed here. Portable variants keep CPU_ALL_VARIANTS
+          # (runtime dispatch) from their matrix extra_cmake.
+          if ('${{ matrix.asset }}' -in @('cpu', 'vulkan')) {
+            switch ($env:CPU_ARCH) {
+              'avx2' {
+                $args += @(
+                  '-DENGINE_ENABLE_NATIVE_CPU=OFF', '-DENGINE_ENABLE_CPU_ALL_VARIANTS=OFF',
+                  '-DGGML_AVX=ON', '-DGGML_AVX2=ON',
+                  '-DGGML_AVX512=OFF', '-DGGML_AVX512_VBMI=OFF',
+                  '-DGGML_AVX512_VNNI=OFF', '-DGGML_AVX512_BF16=OFF',
+                  '-DGGML_AVX_VNNI=OFF'
+                )
+              }
+              'native' {
+                $args += @('-DENGINE_ENABLE_NATIVE_CPU=ON', '-DENGINE_ENABLE_CPU_ALL_VARIANTS=OFF')
+              }
+              'baseline' {
+                $args += @(
+                  '-DENGINE_ENABLE_NATIVE_CPU=OFF', '-DENGINE_ENABLE_CPU_ALL_VARIANTS=OFF',
+                  '-DGGML_AVX=OFF', '-DGGML_AVX2=OFF',
+                  '-DGGML_AVX512=OFF', '-DGGML_AVX512_VBMI=OFF',
+                  '-DGGML_AVX512_VNNI=OFF', '-DGGML_AVX512_BF16=OFF',
+                  '-DGGML_AVX_VNNI=OFF'
+                )
+              }
+              default { throw "Unknown CPU_ARCH: $($env:CPU_ARCH)" }
+            }
+          }
+          if ($env:ENABLE_LTO -eq 'true') { $args += '-DGGML_LTO=ON' }
+
+          Write-Host ('> cmake ' + ($args -join ' '))
+          cmake @args
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
+          Select-String -Path "build/${{ matrix.asset }}/CMakeCache.txt" -Pattern '^(GGML_OPENMP_ENABLED|AUDIOCPP_VERSION|ENGINE_ENABLE_VULKAN):'
+
+      - name: Build
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targets = "$env:BUILD_TARGETS".Trim().Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
+          cmake --build "build/${{ matrix.asset }}" --config Release -j $env:NUMBER_OF_PROCESSORS --target $targets
+          if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE" }
+
+      - name: Bundle VC runtime
+        working-directory: build/${{ matrix.asset }}/bin
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw 'vswhere.exe was not found; cannot locate the VC redist files' }
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $redist = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory |
+            Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending |
+            Select-Object -First 1
+          if (-not $redist) { throw "No MSVC redist directory under $vs\VC\Redist\MSVC" }
+          Write-Host "Redist dir: $($redist.FullName)"
+
+          $patterns = 'vcruntime140*.dll', 'msvcp140*.dll', 'vcomp140*.dll', 'libomp140*.dll'
+          $found = @()
+          foreach ($p in $patterns) {
+            $found += Get-ChildItem -Path $redist.FullName -Recurse -Filter $p -File -ErrorAction SilentlyContinue
+          }
+          $x64 = @($found | Where-Object { $_.FullName -match '\\x64\\' })
+          if ($x64.Count -gt 0) { $found = $x64 }
+          $seen = @{}
+          foreach ($dll in $found) {
+            if ($seen.ContainsKey($dll.Name)) { continue }
+            $seen[$dll.Name] = $true
+            Copy-Item -LiteralPath $dll.FullName -Destination . -Force
+          }
+          $bundled = @(Get-ChildItem *.dll | Select-Object -ExpandProperty Name | Sort-Object)
+          Write-Host ("bundled: " + ($bundled -join ', '))
+          if (-not ($bundled | Where-Object { $_ -like 'vcruntime140*' })) {
+            throw "No vcruntime140 DLL anywhere under $($redist.FullName); the package would not start on a clean machine"
+          }
+
+          # Cross-check against the real PE imports so a missing runtime can
+          # never be packaged silently again.
+          $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+          if (-not $dumpbin) {
+            Write-Host '::warning::dumpbin.exe is not on PATH; skipping import verification'
+          } else {
+            $deps = @{}
+            foreach ($exe in Get-ChildItem -Filter *.exe) {
+              $inDeps = $false
+              foreach ($line in (& $dumpbin /dependents $exe.Name 2>$null)) {
+                if ($line -match 'following dependencies') { $inDeps = $true; continue }
+                if (-not $inDeps) { continue }
+                # dumpbin emits a blank line right after the header; blank
+                # lines are skipped and only real text ends the section.
+                if ($line.Trim() -eq '') { continue }
+                if ($line -match '^\s+([A-Za-z0-9_.\-]+\.dll)\s*$') { $deps[$Matches[1]] = $true }
+                else { $inDeps = $false }
+              }
+            }
+            Write-Host ('imports: ' + (($deps.Keys | Sort-Object) -join ', '))
+            $missing = @($deps.Keys |
+              Where-Object { $_ -match '^(vcruntime|msvcp|vcomp|concrt|libomp|msvcr)' } |
+              Where-Object { -not (Test-Path $_) })
+            if ($missing.Count -gt 0) {
+              throw "Runtime DLLs imported by the binaries are missing from the package: $($missing -join ', ')"
+            }
+          }
+
+      - name: Smoke test binaries
+        working-directory: build/${{ matrix.asset }}/bin
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-UnresolvedImports {
+            param([string]$ExeName)
+            $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+            if (-not $dumpbin) { return @('<dumpbin.exe not on PATH>') }
+            $inDeps = $false
+            $unresolved = @()
+            foreach ($line in (& $dumpbin /dependents $ExeName 2>$null)) {
+              if ($line -match 'following dependencies') { $inDeps = $true; continue }
+              if (-not $inDeps) { continue }
+              if ($line.Trim() -eq '') { continue }
+              if ($line -notmatch '^\s+([A-Za-z0-9_.\-]+\.dll)\s*$') { $inDeps = $false; continue }
+              $dll = $Matches[1]
+              if (Test-Path $dll) { continue }
+              $onPath = $false
+              foreach ($dir in $env:PATH.Split(';')) {
+                if ($dir -and (Test-Path (Join-Path $dir $dll))) { $onPath = $true; break }
+              }
+              if (-not $onPath) { $unresolved += $dll }
+            }
+            return $unresolved
+          }
+          foreach ($name in 'audiocpp_cli.exe', 'audiocpp_server.exe') {
+            if (-not (Test-Path $name)) { throw "Expected binary was not built: $name" }
+            & ".\$name" --version
+            if ($LASTEXITCODE -ne 0) {
+              $hex = '0x{0:X8}' -f ($LASTEXITCODE -band 0xFFFFFFFF)
+              throw "$name --version exited with $LASTEXITCODE ($hex); unresolved imports: $((Get-UnresolvedImports $name) -join ', ')"
+            }
+          }
+          if (Test-Path 'audiocpp_gguf.exe') {
+            & .\audiocpp_gguf.exe --help
+            if ($LASTEXITCODE -ne 0) {
+              $hex = '0x{0:X8}' -f ($LASTEXITCODE -band 0xFFFFFFFF)
+              throw "audiocpp_gguf.exe --help exited with $LASTEXITCODE ($hex); unresolved imports: $((Get-UnresolvedImports 'audiocpp_gguf.exe') -join ', ')"
+            }
+          }
+
+      - name: Stage bundle
+        working-directory: build/${{ matrix.asset }}/bin
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Resolve the repo root through GITHUB_WORKSPACE instead of counting
+          # ".." levels - a miscount silently tries to copy build\LICENSE.
+          $root = $env:GITHUB_WORKSPACE
+          if (-not $root) { $root = (Resolve-Path '..\..\..').Path }
+          Write-Host "repo root: $root"
+          $license = Join-Path $root 'LICENSE'
+          if (-not (Test-Path -LiteralPath $license)) { throw "LICENSE not found at $license" }
+          Copy-Item -LiteralPath $license -Destination . -Force
+          foreach ($dir in 'tools', 'model_specs') {
+            $src = Join-Path $root $dir
+            if (Test-Path -LiteralPath $src) {
+              Copy-Item -Recurse -LiteralPath $src -Destination (Join-Path (Get-Location) $dir) -Force
+            } else {
+              Write-Host "::warning::$src not present in the checkout; skipping"
+            }
+          }
+          $entries = Get-ChildItem -Force | Sort-Object Name
+          $entries | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
+          @("**package contents - ${{ matrix.asset }} (top level)**", '') +
+            ($entries | ForEach-Object { "- $($_.Name)" }) |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Package zip
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zip  = "dist/audio-${{ needs.get-version.outputs.tag }}-bin-windows-x64-${{ matrix.asset }}.zip"
+          Compress-Archive -Path "build/${{ matrix.asset }}/bin/*" -DestinationPath $zip -CompressionLevel Optimal
+          $info = Get-Item $zip
+          Write-Host ("{0}  {1} MB" -f $info.Name, [math]::Round($info.Length / 1MB, 2))
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          $hash | Out-File -FilePath "$zip.sha256" -Encoding utf8
+          @("### ${{ matrix.asset }}", "", "- zip: $($info.Name) ($($info.Length) bytes)", "- sha256: ``$hash``") |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Build and stage C API library
+        if: ${{ env.INCLUDE_LIBS }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Mirrors the `lib-windows-x64-*` steps in upstream release.yml:
+          # reconfigure the same build tree with AUDIOCPP_BUILD_C_API=ON and
+          # compile the `audiocpp` shared library target.
+          cmake -S . -B "build/${{ matrix.asset }}" -DAUDIOCPP_BUILD_C_API=ON
+          if ($LASTEXITCODE -ne 0) { throw "C API configure failed with exit code $LASTEXITCODE" }
+          cmake --build "build/${{ matrix.asset }}" --config Release -j $env:NUMBER_OF_PROCESSORS --target audiocpp
+          if ($LASTEXITCODE -ne 0) { throw "C API build failed with exit code $LASTEXITCODE" }
+
+          $root = $env:GITHUB_WORKSPACE
+          $lib = Join-Path $root "dist-lib-${{ matrix.asset }}"
+          New-Item -ItemType Directory -Force -Path (Join-Path $lib 'libs'), (Join-Path $lib 'include') | Out-Null
+          Copy-Item -LiteralPath (Join-Path $root 'include\audiocpp.h') -Destination (Join-Path $lib 'include') -Force
+          Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination $lib -Force
+          $binDir = Join-Path $root "build/${{ matrix.asset }}/bin"
+          Get-ChildItem -LiteralPath $binDir -Filter '*.dll' | Copy-Item -Destination (Join-Path $lib 'libs') -Force
+          foreach ($f in (Get-ChildItem -LiteralPath $binDir -Filter 'audiocpp.*')) {
+            Move-Item -LiteralPath $f.FullName -Destination (Join-Path $lib 'libs') -Force
+          }
+          $zip = Join-Path $root "dist/audio-${{ needs.get-version.outputs.tag }}-lib-windows-x64-${{ matrix.asset }}.zip"
+          Compress-Archive -Path "$lib/*" -DestinationPath $zip -CompressionLevel Optimal
+          $info = Get-Item $zip
+          Write-Host ("{0}  {1} MB" -f $info.Name, [math]::Round($info.Length / 1MB, 2))
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: audio-${{ needs.get-version.outputs.tag }}-bin-windows-x64-${{ matrix.asset }}
+          path: dist/audio-${{ needs.get-version.outputs.tag }}-bin-windows-x64-${{ matrix.asset }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ env.INCLUDE_LIBS }}
+        with:
+          name: audio-${{ needs.get-version.outputs.tag }}-lib-windows-x64-${{ matrix.asset }}
+          path: dist/audio-${{ needs.get-version.outputs.tag }}-lib-windows-x64-${{ matrix.asset }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  windows-cuda:
+    name: 'Windows x64 (CUDA ${{ matrix.label }})'
+    needs: get-version
+    runs-on: windows-2022
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda: '12.4.1'
+            label: '12.4'
+            cuda_archs: '61-virtual;70;75;80;86;89;90'
+          - cuda: '13.3.1'
+            label: '13.3'
+            cuda_archs: '75;80;86;89;90;120'
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          token: ${{ secrets.PUBLISH_TOKEN || github.token }}
+          ref: ${{ needs.get-version.outputs.source_sha }}
+
+      - name: Install CUDA ${{ matrix.cuda }}
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: ${{ matrix.cuda }}
+          method: 'local'
+          log-file-suffix: 'windows-cuda-${{ matrix.label }}.txt'
+
+      - name: Install CMake ${{ env.CMAKE_VERSION }} and Ninja ${{ env.NINJA_VERSION }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:RUNNER_TEMP 'tools'
+          $cmakeDir = Join-Path $tools "cmake-${{ env.CMAKE_VERSION }}-windows-x86_64"
+          $ninjaDir = Join-Path $tools 'ninja'
+          New-Item -ItemType Directory -Force -Path $tools, $ninjaDir | Out-Null
+
+          $cmakeZip = Join-Path $tools 'cmake.zip'
+          curl.exe -L --fail-with-body -o $cmakeZip `
+            "https://github.com/Kitware/CMake/releases/download/v${{ env.CMAKE_VERSION }}/cmake-${{ env.CMAKE_VERSION }}-windows-x86_64.zip"
+          Expand-Archive -LiteralPath $cmakeZip -DestinationPath $tools -Force
+
+          $ninjaZip = Join-Path $tools 'ninja.zip'
+          curl.exe -L --fail-with-body -o $ninjaZip `
+            "https://github.com/ninja-build/ninja/releases/download/v${{ env.NINJA_VERSION }}/ninja-win.zip"
+          Expand-Archive -LiteralPath $ninjaZip -DestinationPath $ninjaDir -Force
+
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $cmakeDir 'bin')
+          Add-Content -Path $env:GITHUB_PATH -Value $ninjaDir
+          & (Join-Path $cmakeDir 'bin\cmake.exe') --version | Select-Object -First 1
+
+      - name: Show toolchain
+        run: |
+          cl /? 2>&1 | Select-Object -First 1
+          nvcc --version
+          cmake --version | Select-Object -First 1
+          ninja --version
+          Write-Host "CUDA_PATH = $env:CUDA_PATH"
+
+      - name: Configure and build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul
+          if errorlevel 1 exit /b 1
+          cmake -S . -B "build/cuda${{ matrix.label }}" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            "-DCMAKE_C_FLAGS=/utf-8" "-DCMAKE_CXX_FLAGS=/utf-8 /EHsc" ^
+            -DENGINE_ENABLE_CUDA=ON -DENGINE_ENABLE_CUDA_GRAPHS=ON ^
+            -DENGINE_ENABLE_OPENMP=OFF -DGGML_OPENMP=OFF ^
+            -DENGINE_ENABLE_VULKAN=OFF -DENGINE_ENABLE_METAL=OFF ^
+            -DENGINE_ENABLE_NATIVE_CPU=ON -DENGINE_ENABLE_LLAMAFILE=ON ^
+            -DENGINE_BUILD_TESTS=OFF -DENGINE_ENABLE_CPU_ALL_VARIANTS=ON ^
+            "-DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_archs }}" ^
+            "-DCMAKE_CUDA_FLAGS=-Xcompiler=/utf-8 %CUDA_EXTRA_FLAGS%" ^
+            -DAUDIOCPP_DEPLOYMENT_BUILD=ON -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=ON ^
+            -DAUDIOCPP_VERSION=${{ needs.get-version.outputs.version }} ^
+            -DGGML_LTO=%ENABLE_LTO% ^
+            "-DCUDAToolkit_ROOT=%CUDA_PATH%"
+          if errorlevel 1 exit /b 1
+          cmake --build "build/cuda${{ matrix.label }}" --config Release -j %NUMBER_OF_PROCESSORS% --target %BUILD_TARGETS%
+          if errorlevel 1 exit /b 1
+
+      - name: Bundle CUDA runtime
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # robocopy reports SUCCESS with exit codes 0-7 (1 = files copied).
+          # PowerShell would turn a non-zero native exit into an error, so opt
+          # out and only treat >=8 as a real failure.
+          if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+            $PSNativeCommandUseErrorActionPreference = $false
+          }
+          $dst = "build\cudart"
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          $dlls = 'cudart64_*.dll', 'cublas64_*.dll', 'cublasLt64_*.dll', 'cufft64_*.dll'
+          foreach ($src in "$env:CUDA_PATH\bin", "$env:CUDA_PATH\lib", "$env:CUDA_PATH\bin\x64") {
+            if (-not (Test-Path $src)) { continue }
+            robocopy $src $dst $dlls /NFL /NDL /NJH /NJS | Out-Null
+            $code = $LASTEXITCODE
+            if ($code -ge 8) { throw "robocopy failed copying from $src (exit code $code)" }
+          }
+          if (-not (Get-ChildItem -Path $dst -Filter 'cudart64_*.dll' -ErrorAction SilentlyContinue)) {
+            throw "CUDA runtime DLLs were not found under $env:CUDA_PATH"
+          }
+          Get-ChildItem $dst -Filter *.dll | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
+          exit 0
+
+      - name: Bundle VC runtime
+        working-directory: build/cuda${{ matrix.label }}/bin
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw 'vswhere.exe was not found; cannot locate the VC redist files' }
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $redist = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory |
+            Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending |
+            Select-Object -First 1
+          if (-not $redist) { throw "No MSVC redist directory under $vs\VC\Redist\MSVC" }
+          Write-Host "Redist dir: $($redist.FullName)"
+
+          $patterns = 'vcruntime140*.dll', 'msvcp140*.dll'
+          $found = @()
+          foreach ($p in $patterns) {
+            $found += Get-ChildItem -Path $redist.FullName -Recurse -Filter $p -File -ErrorAction SilentlyContinue
+          }
+          $x64 = @($found | Where-Object { $_.FullName -match '\\x64\\' })
+          if ($x64.Count -gt 0) { $found = $x64 }
+          $seen = @{}
+          foreach ($dll in $found) {
+            if ($seen.ContainsKey($dll.Name)) { continue }
+            $seen[$dll.Name] = $true
+            Copy-Item -LiteralPath $dll.FullName -Destination . -Force
+          }
+          $bundled = @(Get-ChildItem *.dll | Where-Object { $_.Name -notlike 'ggml*' } | Select-Object -ExpandProperty Name | Sort-Object)
+          Write-Host ("bundled: " + ($bundled -join ', '))
+          if (-not ($bundled | Where-Object { $_ -like 'vcruntime140*' })) {
+            throw "No vcruntime140 DLL anywhere under $($redist.FullName); the package would not start on a clean machine"
+          }
+
+          $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+          if (-not $dumpbin) {
+            Write-Host '::warning::dumpbin.exe is not on PATH; skipping import verification'
+          } else {
+            $deps = @{}
+            foreach ($exe in Get-ChildItem -Filter *.exe) {
+              $inDeps = $false
+              foreach ($line in (& $dumpbin /dependents $exe.Name 2>$null)) {
+                if ($line -match 'following dependencies') { $inDeps = $true; continue }
+                if (-not $inDeps) { continue }
+                if ($line.Trim() -eq '') { continue }
+                if ($line -match '^\s+([A-Za-z0-9_.\-]+\.dll)\s*$') { $deps[$Matches[1]] = $true }
+                else { $inDeps = $false }
+              }
+            }
+            Write-Host ('imports: ' + (($deps.Keys | Sort-Object) -join ', '))
+            $missing = @($deps.Keys |
+              Where-Object { $_ -match '^(vcruntime|msvcp|vcomp|concrt|libomp|msvcr)' } |
+              Where-Object { -not (Test-Path $_) })
+            if ($missing.Count -gt 0) {
+              throw "Runtime DLLs imported by the binaries are missing from the package: $($missing -join ', ')"
+            }
+          }
+
+      - name: Smoke test binaries
+        working-directory: build/cuda${{ matrix.label }}/bin
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cudartDir = Join-Path $env:GITHUB_WORKSPACE 'build\cudart'
+          if (Test-Path $cudartDir) { $env:PATH = "$cudartDir;$env:PATH" }
+
+          function Get-UnresolvedImports {
+            param([string]$ExeName)
+            $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+            if (-not $dumpbin) { return @('<dumpbin.exe not on PATH>') }
+            $inDeps = $false
+            $unresolved = @()
+            foreach ($line in (& $dumpbin /dependents $ExeName 2>$null)) {
+              if ($line -match 'following dependencies') { $inDeps = $true; continue }
+              if (-not $inDeps) { continue }
+              if ($line.Trim() -eq '') { continue }
+              if ($line -notmatch '^\s+([A-Za-z0-9_.\-]+\.dll)\s*$') { $inDeps = $false; continue }
+              $dll = $Matches[1]
+              if (Test-Path $dll) { continue }
+              $onPath = $false
+              foreach ($dir in $env:PATH.Split(';')) {
+                if ($dir -and (Test-Path (Join-Path $dir $dll))) { $onPath = $true; break }
+              }
+              if (-not $onPath) { $unresolved += $dll }
+            }
+            return $unresolved
+          }
+
+          foreach ($name in 'audiocpp_cli.exe', 'audiocpp_server.exe') {
+            if (-not (Test-Path $name)) { throw "Expected binary was not built: $name" }
+            & ".\$name" --version
+            if ($LASTEXITCODE -ne 0) {
+              $hex = '0x{0:X8}' -f ($LASTEXITCODE -band 0xFFFFFFFF)
+              $bad = Get-UnresolvedImports $name
+              throw "$name --version exited with $LASTEXITCODE ($hex); unresolved imports: $($bad -join ', ')"
+            }
+          }
+          if (Test-Path 'audiocpp_gguf.exe') {
+            & .\audiocpp_gguf.exe --help
+            if ($LASTEXITCODE -ne 0) {
+              $hex = '0x{0:X8}' -f ($LASTEXITCODE -band 0xFFFFFFFF)
+              $bad = Get-UnresolvedImports 'audiocpp_gguf.exe'
+              throw "audiocpp_gguf.exe --help exited with $LASTEXITCODE ($hex); unresolved imports: $($bad -join ', ')"
+            }
+          }
+
+      - name: Stage bundle
+        working-directory: build/cuda${{ matrix.label }}/bin
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Same GITHUB_WORKSPACE-based resolution as the CPU/Vulkan job.
+          $root = $env:GITHUB_WORKSPACE
+          if (-not $root) { $root = (Resolve-Path '..\..\..').Path }
+          Write-Host "repo root: $root"
+          $license = Join-Path $root 'LICENSE'
+          if (-not (Test-Path -LiteralPath $license)) { throw "LICENSE not found at $license" }
+          Copy-Item -LiteralPath $license -Destination . -Force
+          foreach ($dir in 'tools', 'model_specs') {
+            $src = Join-Path $root $dir
+            if (Test-Path -LiteralPath $src) {
+              Copy-Item -Recurse -LiteralPath $src -Destination (Join-Path (Get-Location) $dir) -Force
+            } else {
+              Write-Host "::warning::$src not present in the checkout; skipping"
+            }
+          }
+          # ggml-*.dll must be here: CPU_ALL_VARIANTS makes backends shared.
+          $entries = Get-ChildItem -Force | Sort-Object Name
+          $entries | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
+          @("**package contents - cuda${{ matrix.label }} bin (top level)**", '') +
+            ($entries | ForEach-Object { "- $($_.Name)" }) |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Package zips
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $tag = '${{ needs.get-version.outputs.tag }}'
+          $bin    = "dist/audio-$tag-bin-windows-x64-cuda${{ matrix.label }}.zip"
+          $cudart = "dist/audio-$tag-cudart-windows-x64-cuda${{ matrix.label }}.zip"
+          Compress-Archive -Path "build/cuda${{ matrix.label }}/bin/*" -DestinationPath $bin    -CompressionLevel Optimal
+          Compress-Archive -Path "build/cudart/*"                      -DestinationPath $cudart -CompressionLevel Optimal
+          $summary = @("### cuda${{ matrix.label }}", "")
+          foreach ($z in $bin, $cudart) {
+            $info  = Get-Item $z
+            $hash  = (Get-FileHash $z -Algorithm SHA256).Hash
+            $hash | Out-File -FilePath "$z.sha256" -Encoding utf8
+            Write-Host ("{0}  {1} MB" -f $info.Name, [math]::Round($info.Length / 1MB, 2))
+            $summary += "- $($info.Name) ($($info.Length) bytes) sha256: ``$hash``"
+          }
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Build and stage C API library
+        if: ${{ env.INCLUDE_LIBS }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S . -B "build/cuda${{ matrix.label }}" -DAUDIOCPP_BUILD_C_API=ON
+          if ($LASTEXITCODE -ne 0) { throw "C API configure failed with exit code $LASTEXITCODE" }
+          cmake --build "build/cuda${{ matrix.label }}" --config Release -j $env:NUMBER_OF_PROCESSORS --target audiocpp
+          if ($LASTEXITCODE -ne 0) { throw "C API build failed with exit code $LASTEXITCODE" }
+
+          $root = $env:GITHUB_WORKSPACE
+          $lib = Join-Path $root "dist-lib-cuda${{ matrix.label }}"
+          New-Item -ItemType Directory -Force -Path (Join-Path $lib 'libs'), (Join-Path $lib 'include') | Out-Null
+          Copy-Item -LiteralPath (Join-Path $root 'include\audiocpp.h') -Destination (Join-Path $lib 'include') -Force
+          Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination $lib -Force
+          $binDir = Join-Path $root "build/cuda${{ matrix.label }}/bin"
+          Get-ChildItem -LiteralPath $binDir -Filter '*.dll' | Copy-Item -Destination (Join-Path $lib 'libs') -Force
+          foreach ($f in (Get-ChildItem -LiteralPath $binDir -Filter 'audiocpp.*')) {
+            Move-Item -LiteralPath $f.FullName -Destination (Join-Path $lib 'libs') -Force
+          }
+          $zip = Join-Path $root "dist/audio-${{ needs.get-version.outputs.tag }}-lib-windows-x64-cuda${{ matrix.label }}.zip"
+          Compress-Archive -Path "$lib/*" -DestinationPath $zip -CompressionLevel Optimal
+          $info = Get-Item $zip
+          Write-Host ("{0}  {1} MB" -f $info.Name, [math]::Round($info.Length / 1MB, 2))
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: audio-${{ needs.get-version.outputs.tag }}-bin-windows-x64-cuda${{ matrix.label }}
+          path: dist/audio-${{ needs.get-version.outputs.tag }}-bin-windows-x64-cuda${{ matrix.label }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: audio-${{ needs.get-version.outputs.tag }}-cudart-windows-x64-cuda${{ matrix.label }}
+          path: dist/audio-${{ needs.get-version.outputs.tag }}-cudart-windows-x64-cuda${{ matrix.label }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ env.INCLUDE_LIBS }}
+        with:
+          name: audio-${{ needs.get-version.outputs.tag }}-lib-windows-x64-cuda${{ matrix.label }}
+          path: dist/audio-${{ needs.get-version.outputs.tag }}-lib-windows-x64-cuda${{ matrix.label }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish Windows assets
+    needs: [get-version, windows, windows-cuda]
+    if: >-
+      ${{
+        always() &&
+        needs.get-version.result == 'success' &&
+        needs.windows.result == 'success' &&
+        needs.windows-cuda.result == 'success' &&
+        (github.ref_type == 'tag' || inputs.publish)
+      }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TOKEN_IS_PAT: ${{ secrets.PUBLISH_TOKEN != '' }}
+    steps:
+      - name: Verify publish target
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${SOURCE_REPOSITORY}" != "${GITHUB_REPOSITORY}" && "${TOKEN_IS_PAT}" != "true" ]]; then
+            echo "::error::Publishing to ${SOURCE_REPOSITORY} from this workflow repository needs a PUBLISH_TOKEN secret with contents:write on that repository."
+            exit 1
+          fi
+          echo "publishing to ${SOURCE_REPOSITORY}"
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+          pattern: audio-${{ needs.get-version.outputs.tag }}-*-windows-x64-*
+
+      - name: Collect and hash assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Each artifact is a directory holding one zip; flatten them so the
+          # upload glob below matches real files.
+          mkdir -p dist
+          find assets -type f -name '*.zip' -exec mv {} dist/ \;
+          rm -rf assets
+          ls -la dist
+          cd dist
+          sha256sum *.zip | tee SHA256SUMS.txt
+          {
+            echo "## Windows assets for ${{ needs.get-version.outputs.tag }}"
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check for existing release
+        id: relstate
+        shell: bash
+        run: |
+          TAG="${{ needs.get-version.outputs.tag }}"
+          if gh release view "$TAG" --repo "$SOURCE_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload binaries to existing release
+        if: ${{ steps.relstate.outputs.exists == 'true' }}
+        shell: bash
+        run: |
+          gh release upload "${{ needs.get-version.outputs.tag }}" dist/*.zip --clobber --repo "$SOURCE_REPOSITORY"
+
+      - name: Create release
+        if: ${{ steps.relstate.outputs.exists != 'true' }}
+        shell: bash
+        run: |
+          gh release create "${{ needs.get-version.outputs.tag }}" dist/*.zip \
+            --target "${{ needs.get-version.outputs.source_sha }}" \
+            --title "${{ needs.get-version.outputs.tag }}" \
+            --generate-notes --repo "$SOURCE_REPOSITORY"
