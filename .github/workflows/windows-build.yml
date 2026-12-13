@@ -79,7 +79,7 @@ jobs:
           fetch-depth: 0
           repository: ${{ env.SOURCE_REPOSITORY }}
           token: ${{ secrets.PUBLISH_TOKEN || github.token }}
-          ref: ${{ env.SOURCE_REF || 'HEAD' }}
+          ref: ${{ env.SOURCE_REF }}
 
       - name: Resolve source revision and tag
         id: version
@@ -463,8 +463,8 @@ jobs:
           - cuda: '12.4.1'
             label: '12.4'
             cuda_archs: '61-virtual;70;75;80;86;89;90'
-          - cuda: '13.3.1'
-            label: '13.3'
+          - cuda: '13.5.1'
+            label: '13.5'
             cuda_archs: '75;80;86;89;90;120'
 
     steps:
@@ -476,7 +476,7 @@ jobs:
           ref: ${{ needs.get-version.outputs.source_sha }}
 
       - name: Install CUDA ${{ matrix.cuda }}
-        uses: Jimver/cuda-toolkit@v0.2.36
+        uses: vhrabar/cuda-toolkit@temp
         with:
           cuda: ${{ matrix.cuda }}
           method: 'local'
