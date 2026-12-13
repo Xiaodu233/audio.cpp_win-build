@@ -19,7 +19,7 @@ on:
         default: ''
         type: string
       publish:
-        description: 'Attach zips to a Release in the SOURCE repo. Needs PUBLISH_TOKEN for a different repo.'
+        description: 'Attach zips to a Release in THIS workflow repository (no PAT needed).'
         required: false
         default: false
         type: boolean
@@ -506,7 +506,9 @@ jobs:
 
       - name: Show toolchain
         run: |
-          cl /? 2>&1 | Select-Object -First 1
+          $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
+          if ($cl) { Write-Host "cl: $($cl.Source)" }
+          else { Write-Host 'cl.exe: not on PATH yet (vcvarsall.bat runs in the configure step)' }
           nvcc --version
           cmake --version | Select-Object -First 1
           ninja --version
@@ -767,17 +769,11 @@ jobs:
     permissions:
       contents: write
     env:
-      TOKEN_IS_PAT: ${{ secrets.PUBLISH_TOKEN != '' }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Verify publish target
+      - name: Show publish target
         shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "${SOURCE_REPOSITORY}" != "${GITHUB_REPOSITORY}" && "${TOKEN_IS_PAT}" != "true" ]]; then
-            echo "::error::Publishing to ${SOURCE_REPOSITORY} from this workflow repository needs a PUBLISH_TOKEN secret with contents:write on that repository."
-            exit 1
-          fi
-          echo "publishing to ${SOURCE_REPOSITORY}"
+        run: echo "publishing to ${GITHUB_REPOSITORY} (this workflow repository)"
 
       - uses: actions/download-artifact@v8
         with:
@@ -809,7 +805,7 @@ jobs:
         shell: bash
         run: |
           TAG="${{ needs.get-version.outputs.tag }}"
-          if gh release view "$TAG" --repo "$SOURCE_REPOSITORY" >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
@@ -819,13 +815,12 @@ jobs:
         if: ${{ steps.relstate.outputs.exists == 'true' }}
         shell: bash
         run: |
-          gh release upload "${{ needs.get-version.outputs.tag }}" dist/*.zip --clobber --repo "$SOURCE_REPOSITORY"
+          gh release upload "${{ needs.get-version.outputs.tag }}" dist/*.zip --clobber --repo "$GITHUB_REPOSITORY"
 
       - name: Create release
         if: ${{ steps.relstate.outputs.exists != 'true' }}
         shell: bash
         run: |
           gh release create "${{ needs.get-version.outputs.tag }}" dist/*.zip \
-            --target "${{ needs.get-version.outputs.source_sha }}" \
             --title "${{ needs.get-version.outputs.tag }}" \
-            --generate-notes --repo "$SOURCE_REPOSITORY"
+            --generate-notes --repo "$GITHUB_REPOSITORY"
